@@ -147,6 +147,11 @@ run_menu_action() {
   ui_clear_screen
 }
 
+run_menu_action_immediate() {
+  "$@"
+  ui_clear_screen
+}
+
 log() {
   printf '%b[INFO]%b %s\n' "${blue}" "${plain}" "$*" >&2
 }
@@ -3222,13 +3227,13 @@ show_menu() {
     ui_group "服务管理"
     ui_option "6" "显示节点链接"
     ui_option "7" "重启 Xray"
-    ui_option "9" "更新 Xray"
-    ui_option "11" "WARP 出站与分流" "安装、状态与站点规则"
+    ui_option "8" "更新 Xray"
+    ui_option "9" "WARP 出站与分流" "安装、状态与站点规则"
 
     echo
     ui_group "危险操作"
-    ui_option "8" "卸载"
-    ui_option "10" "清空所有节点"
+    ui_option "10" "卸载"
+    ui_option "11" "清空所有节点"
     ui_option "0" "退出"
     choice="$(prompt "请选择")"
     case "${choice}" in
@@ -3239,10 +3244,10 @@ show_menu() {
       5) run_menu_action cmd_delete ;;
       6) run_menu_action cmd_links ;;
       7) run_menu_action cmd_restart ;;
-      8) run_menu_action cmd_uninstall ;;
-      9) run_menu_action cmd_update_xray ;;
-      10) run_menu_action cmd_delete_all ;;
-      11) run_menu_action cmd_warp ;;
+      8) run_menu_action cmd_update_xray ;;
+      9) run_menu_action_immediate cmd_warp ;;
+      10) run_menu_action cmd_uninstall ;;
+      11) run_menu_action cmd_delete_all ;;
       0) return ;;
       *)
         warn "未知选项：${choice}"
