@@ -15,6 +15,7 @@ XRAY_DAT_DIR="${CXN_XRAY_DAT_DIR:-/usr/local/share/xray}"
 XRAY_GEOIP_LATEST_URL="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
 XRAY_GEOSITE_LATEST_URL="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat"
 XRAY_SERVICE_NAME="${CXN_XRAY_SERVICE_NAME:-xray}"
+WARP_MENU_URL="${CXN_WARP_MENU_URL:-https://gitlab.com/fscarmen/warp/-/raw/main/menu.sh}"
 DEFAULT_WS_CLIENT_ADDR="${CXN_DEFAULT_WS_CLIENT_ADDR:-www.wto.org}"
 
 red='\033[0;31m'
@@ -1520,6 +1521,13 @@ blank_state_json() {
       certificate_file: "",
       key_file: ""
     },
+    warp: {
+      enabled: false,
+      socks_host: "127.0.0.1",
+      socks_port: 40000,
+      preset_groups: [],
+      custom_domains: []
+    },
     nodes: []
   }'
 }
@@ -1562,6 +1570,13 @@ reset_state_file() {
         certificate_file: $cert,
         key_file: $key
       },
+      warp: {
+        enabled: false,
+        socks_host: "127.0.0.1",
+        socks_port: 40000,
+        preset_groups: [],
+        custom_domains: []
+      },
       nodes: []
     }' >"${tmp_state}"
   chmod 600 "${tmp_state}" 2>/dev/null || true
@@ -1576,6 +1591,130 @@ load_state_globals() {
   ws_client_port="$(jq -r '(.ws.client_port // ([.nodes[]? | select(.type == "vless-ws-tls" or .type == "vmess-ws-tls" or .type == "vless-xhttp-tls") | (.public_port // .port)] | first) // 443)' "${STATE_FILE}")"
   ws_cert_file="$(jq -r '.ws.certificate_file // ""' "${STATE_FILE}")"
   ws_key_file="$(jq -r '.ws.key_file // ""' "${STATE_FILE}")"
+}
+
+warp_is_enabled() {
+  state_exists && jq -e '.warp.enabled == true' "${STATE_FILE}" >/dev/null 2>&1
+}
+
+warp_preset_domains_json() {
+  jq -c '
+    def preset_domains:
+      {
+        openai: ["geosite:openai"],
+        netflix: ["geosite:netflix"],
+        google: ["geosite:google"],
+        youtube: ["geosite:youtube"],
+        telegram: ["geosite:telegram"],
+        disney: ["geosite:disney"]
+      };
+    [(.warp.preset_groups // [])[] as $group | preset_domains[$group][]?]
+    + [(.warp.custom_domains // [])[] | "domain:" + .]
+    | unique' "${STATE_FILE}"
+}
+
+update_warp_state() {
+  local enabled="$1"
+  local host="$2"
+  local port="$3"
+  local groups_json="$4"
+  local domains_json="$5"
+  local tmp_state
+
+  ensure_state
+  require_json_number "WARP SOCKS5 端口" "${port}"
+  jq -e --argjson groups "${groups_json}" --argjson domains "${domains_json}" \
+    -n '($groups | type == "array") and ($domains | type == "array")' >/dev/null \
+    || die "WARP 预设分组和自定义域名必须是 JSON 数组。"
+  tmp_state="$(mktemp "${STATE_DIR}/state.XXXXXX")"
+  jq --argjson enabled "${enabled}" --arg host "${host}" --argjson port "${port}" \
+    --argjson groups "${groups_json}" --argjson domains "${domains_json}" '
+      .warp = {
+        enabled: $enabled,
+        socks_host: $host,
+        socks_port: $port,
+        preset_groups: $groups,
+        custom_domains: $domains
+      }' "${STATE_FILE}" >"${tmp_state}"
+  chmod 600 "${tmp_state}" 2>/dev/null || true
+  mv "${tmp_state}" "${STATE_FILE}"
+}
+
+validate_warp_domain() {
+  [[ "$1" =~ ^([[:alnum:]][[:alnum:].-]*[[:alnum:]])$ ]] && [[ "$1" == *.* ]]
+}
+
+warp_socks_reachable() {
+  local host="$1"
+  local port="$2"
+
+  command -v curl >/dev/null 2>&1 || return 1
+  curl --fail --silent --show-error --max-time 12 \
+    --proxy "socks5h://${host}:${port}" \
+    https://www.cloudflare.com/cdn-cgi/trace >/dev/null
+}
+
+warp_detect_socks_port() {
+  local port
+  for port in 40000 40001 1080; do
+    if warp_socks_reachable "127.0.0.1" "${port}"; then
+      printf '%s' "${port}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+show_warp_status() {
+  local enabled="false"
+  local host="127.0.0.1"
+  local port="40000"
+  local groups=""
+  local domains=""
+
+  ensure_state
+  enabled="$(jq -r '.warp.enabled // false' "${STATE_FILE}")"
+  host="$(jq -r '.warp.socks_host // "127.0.0.1"' "${STATE_FILE}")"
+  port="$(jq -r '.warp.socks_port // 40000' "${STATE_FILE}")"
+  groups="$(jq -r '(.warp.preset_groups // []) | if length == 0 then "无" else join("、") end' "${STATE_FILE}")"
+  domains="$(jq -r '(.warp.custom_domains // []) | if length == 0 then "无" else join("、") end' "${STATE_FILE}")"
+
+  ui_title "WARP 出站与分流" "仅命中所选域名的流量经本地 WARP SOCKS5 转发。"
+  ui_kv "Xray 分流" "${enabled}"
+  ui_kv "SOCKS5 地址" "${host}:${port}"
+  ui_kv "SOCKS5 连通性" "$(warp_socks_reachable "${host}" "${port}" && printf '%b可用%b' "${green}" "${plain}" || printf '%b不可用%b' "${red}" "${plain}")"
+  ui_kv "预设站点组" "${groups}"
+  ui_kv "自定义域名" "${domains}"
+}
+
+install_warp_socks() {
+  local warp_script
+  local family
+  local port
+
+  need_root
+  command -v curl >/dev/null 2>&1 || die "安装 WARP 需要 curl。"
+  tmp_dir="${tmp_dir:-$(mktemp -d)}"
+  warp_script="${tmp_dir}/warp-menu.sh"
+  family=6
+  if ! ip -4 route get 1.1.1.1 >/dev/null 2>&1; then
+    family=4
+  fi
+
+  ui_section "安装 Cloudflare WARP"
+  ui_note "将从 fscarmen/warp 下载其菜单脚本，并为当前网络补足 IPv${family} 出站。"
+  ui_note "来源：${WARP_MENU_URL}"
+  curl -fsSL "${WARP_MENU_URL}" -o "${warp_script}" || die "无法下载 WARP 安装脚本。"
+  yes '' | bash "${warp_script}" "${family}" || die "WARP 安装脚本执行失败。"
+
+  if port="$(warp_detect_socks_port)"; then
+    update_warp_state true "127.0.0.1" "${port}" '["openai"]' '[]'
+    rebuild_config_from_state
+    restart_xray
+    log "WARP SOCKS5 已验证：127.0.0.1:${port}；已默认启用 OpenAI 分流。"
+  else
+    die "未能在候选端口 40000、40001、1080 验证 WARP SOCKS5。请在 WARP 菜单确认 SOCKS5 已开启后重试。"
+  fi
 }
 
 update_state_ws_metadata() {
@@ -1930,6 +2069,19 @@ build_config_from_state_to_file() {
           },
           sniffing: sniffing
         };
+      def warp_domains:
+        {
+          openai: ["geosite:openai"],
+          netflix: ["geosite:netflix"],
+          google: ["geosite:google"],
+          youtube: ["geosite:youtube"],
+          telegram: ["geosite:telegram"],
+          disney: ["geosite:disney"]
+        };
+      def selected_warp_domains:
+        [($state.warp.preset_groups // [])[] as $group | warp_domains[$group][]?]
+        + [($state.warp.custom_domains // [])[] | "domain:" + .]
+        | unique;
       {
         log: {
           access: ($xray_log_dir + "/access.log"),
@@ -1948,7 +2100,19 @@ build_config_from_state_to_file() {
         outbounds: [
           { protocol: "freedom", tag: "direct" },
           { protocol: "blackhole", tag: "block" }
-        ],
+        ]
+        + (if $state.warp.enabled == true then [
+            {
+              protocol: "socks",
+              tag: "warp",
+              settings: {
+                servers: [{
+                  address: ($state.warp.socks_host // "127.0.0.1"),
+                  port: ($state.warp.socks_port // 40000)
+                }]
+              }
+            }
+          ] else [] end),
         dns: {
           servers: [
             "1.1.1.1",
@@ -1960,13 +2124,22 @@ build_config_from_state_to_file() {
         },
         routing: {
           domainStrategy: "IPIfNonMatch",
-          rules: [
-            {
-              type: "field",
-              ip: ["geoip:private"],
-              outboundTag: "block"
-            }
-          ]
+          rules: (
+            (if $state.warp.enabled == true and (selected_warp_domains | length > 0) then [
+              {
+                type: "field",
+                domain: selected_warp_domains,
+                outboundTag: "warp"
+              }
+            ] else [] end)
+            + [
+              {
+                type: "field",
+                ip: ["geoip:private"],
+                outboundTag: "block"
+              }
+            ]
+          )
         }
       }' "${STATE_FILE}" >"${output_file}"
 }
@@ -2447,6 +2620,92 @@ confirm_reinitialize_existing_nodes() {
   confirm "是否继续安装/重新初始化（回车默认继续）" "y" || die "已取消。"
 }
 
+configure_warp_domains() {
+  local groups_json
+  local domains_json
+  local selection
+  local domain
+
+  ensure_state
+  groups_json="$(jq -c '.warp.preset_groups // []' "${STATE_FILE}")"
+  domains_json="$(jq -c '.warp.custom_domains // []' "${STATE_FILE}")"
+  ui_section "WARP 分流站点"
+  ui_note "1 OpenAI  2 Netflix  3 Google  4 YouTube  5 Telegram  6 Disney+"
+  ui_note "当前预设：$(jq -r 'if length == 0 then "无" else join("、") end' <<<"${groups_json}")"
+  selection="$(prompt "输入要启用的预设编号（如 1,2；留空保留当前）")"
+  if [[ -n "${selection}" ]]; then
+    groups_json="$(jq -cn --arg value "${selection}" '
+      ($value | split(",") | map(gsub("^\\s+|\\s+$"; ""))) as $items
+      | [ $items[] | {"1":"openai","2":"netflix","3":"google","4":"youtube","5":"telegram","6":"disney"}[.] // empty ] | unique')"
+  fi
+
+  while confirm "添加一个自定义域名吗" "n"; do
+    domain="$(prompt "域名，例如 example.com")"
+    validate_warp_domain "${domain}" || { warn "域名格式不正确。"; continue; }
+    domains_json="$(jq -cn --argjson existing "${domains_json}" --arg domain "${domain}" '$existing + [$domain] | unique')"
+  done
+
+  update_warp_state "$(jq -r '.warp.enabled // false' "${STATE_FILE}")" \
+    "$(jq -r '.warp.socks_host // "127.0.0.1"' "${STATE_FILE}")" \
+    "$(jq -r '.warp.socks_port // 40000' "${STATE_FILE}")" \
+    "${groups_json}" "${domains_json}"
+  rebuild_config_from_state
+  restart_xray
+}
+
+cmd_warp() {
+  local choice
+  local enabled
+  local host
+  local port
+  local groups_json
+  local domains_json
+
+  ensure_state
+  while true; do
+    show_warp_status
+    echo
+    ui_option "1" "安装/修复 WARP" "安装后自动探测并验证 SOCKS5"
+    ui_option "2" "启用分流" "保留现有规则并写入 Xray"
+    ui_option "3" "停用分流" "不卸载 WARP，仅移除 Xray 路由"
+    ui_option "4" "管理分流站点"
+    ui_option "5" "测试 WARP SOCKS5"
+    ui_option "0" "返回主菜单"
+    choice="$(prompt "请选择")"
+    case "${choice}" in
+      1) install_warp_socks ;;
+      2)
+        host="$(jq -r '.warp.socks_host // "127.0.0.1"' "${STATE_FILE}")"
+        port="$(jq -r '.warp.socks_port // 40000' "${STATE_FILE}")"
+        if ! warp_socks_reachable "${host}" "${port}"; then
+          warn "WARP SOCKS5 不可用，请先选择“安装/修复 WARP”。"
+        else
+          groups_json="$(jq -c '.warp.preset_groups // []' "${STATE_FILE}")"
+          domains_json="$(jq -c '.warp.custom_domains // []' "${STATE_FILE}")"
+          update_warp_state true "${host}" "${port}" "${groups_json}" "${domains_json}"
+          rebuild_config_from_state
+          restart_xray
+        fi
+        ;;
+      3)
+        groups_json="$(jq -c '.warp.preset_groups // []' "${STATE_FILE}")"
+        domains_json="$(jq -c '.warp.custom_domains // []' "${STATE_FILE}")"
+        update_warp_state false "$(jq -r '.warp.socks_host // "127.0.0.1"' "${STATE_FILE}")" "$(jq -r '.warp.socks_port // 40000' "${STATE_FILE}")" "${groups_json}" "${domains_json}"
+        rebuild_config_from_state
+        restart_xray
+        ;;
+      4) configure_warp_domains ;;
+      5)
+        host="$(jq -r '.warp.socks_host // "127.0.0.1"' "${STATE_FILE}")"
+        port="$(jq -r '.warp.socks_port // 40000' "${STATE_FILE}")"
+        warp_socks_reachable "${host}" "${port}" && log "WARP SOCKS5 可用：${host}:${port}" || warn "WARP SOCKS5 不可用：${host}:${port}"
+        ;;
+      0) return ;;
+      *) warn "未知选项：${choice}" ;;
+    esac
+  done
+}
+
 cmd_install() {
   need_root
   check_system
@@ -2469,6 +2728,12 @@ cmd_install() {
   restart_xray
   write_links_from_state
   print_state_summary "安装完成"
+  if confirm "是否现在安装 Cloudflare WARP 出站并默认让 OpenAI 流量走 WARP" "n"; then
+    install_warp_socks
+    print_state_summary "WARP 分流已启用"
+  else
+    ui_note "已跳过 WARP 安装；以后可在主菜单的“WARP 出站与分流”中配置。"
+  fi
 }
 
 cmd_add() {
@@ -2751,6 +3016,7 @@ Cloudflare Xray Node 管理脚本
   modify      修改已有节点配置
   delete      删除一个已管理节点（不卸载 Xray）并重建配置
   delete-all  清空所有已管理节点（不卸载 Xray）并重建空配置
+  warp        管理 Cloudflare WARP SOCKS5 出站及域名分流
   links       重新生成并显示节点链接
   restart     重启 Xray 服务
   uninstall   卸载 Xray，并移除本脚本状态和链接文件
@@ -2770,6 +3036,7 @@ show_menu() {
     ui_kv "Xray 版本" "$(xray_update_status_text)"
     ui_kv "状态文件" "$(state_status_text)  ${STATE_FILE}"
     ui_kv "节点数量" "${count}"
+    ui_kv "WARP 分流" "$(warp_is_enabled && printf '%b启用%b' "${green}" "${plain}" || printf '%b未启用%b' "${dim}" "${plain}")"
     ui_kv "链接文件" "$(links_status_text)  ${LINKS_FILE}"
 
     echo
@@ -2785,6 +3052,7 @@ show_menu() {
     ui_option "6" "显示节点链接"
     ui_option "7" "重启 Xray"
     ui_option "9" "更新 Xray"
+    ui_option "11" "WARP 出站与分流" "安装、状态与站点规则"
 
     echo
     ui_group "危险操作"
@@ -2803,6 +3071,7 @@ show_menu() {
       8) run_menu_action cmd_uninstall ;;
       9) run_menu_action cmd_update_xray ;;
       10) run_menu_action cmd_delete_all ;;
+      11) run_menu_action cmd_warp ;;
       0) return ;;
       *)
         warn "未知选项：${choice}"
@@ -2825,6 +3094,7 @@ dispatch_command() {
     modify) cmd_modify ;;
     delete) cmd_delete ;;
     delete-all) cmd_delete_all ;;
+    warp) cmd_warp ;;
     links) cmd_links ;;
     restart) cmd_restart ;;
     uninstall) cmd_uninstall ;;
