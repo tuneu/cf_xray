@@ -1654,11 +1654,6 @@ warp_socks_reachable() {
     https://www.cloudflare.com/cdn-cgi/trace >/dev/null 2>&1
 }
 
-warp_network_is_installed() {
-  [[ -s /etc/wireguard/warp.conf ]] \
-    || systemctl list-unit-files 'wg-quick@warp.service' --no-legend 2>/dev/null | grep -q '^wg-quick@warp\.service'
-}
-
 wireproxy_is_installed() {
   command -v wireproxy >/dev/null 2>&1 || [[ -s /etc/wireguard/proxy.conf ]]
 }
@@ -1709,13 +1704,28 @@ run_warp_menu_command() {
   local status
 
   set +o pipefail
-  if yes '' | bash "${warp_script}" "${command}"; then
-    status=0
-  else
-    status=$?
-  fi
+  case "${command}" in
+    w) printf '1\n' | bash "${warp_script}" "${command}" ;;
+    *) yes '' | bash "${warp_script}" "${command}" ;;
+  esac
+  status=$?
   set -o pipefail
   return "${status}"
+}
+
+wait_for_warp_socks() {
+  local attempts=15
+  local port
+
+  while (( attempts > 0 )); do
+    if port="$(warp_detect_socks_port)"; then
+      printf '%s' "${port}"
+      return 0
+    fi
+    sleep 1
+    attempts=$((attempts - 1))
+  done
+  return 1
 }
 
 show_warp_status() {
@@ -1742,46 +1752,37 @@ show_warp_status() {
 
 install_warp_socks() {
   local warp_script
-  local family
   local port
 
   need_root
   command -v curl >/dev/null 2>&1 || die "安装 WARP 需要 curl。"
   tmp_dir="${tmp_dir:-$(mktemp -d)}"
   warp_script="${tmp_dir}/warp-menu.sh"
-  family=6
-  if ! ip -4 route get 1.1.1.1 >/dev/null 2>&1; then
-    family=4
-  fi
 
-  ui_section "安装/修复 Cloudflare WARP"
-  ui_note "将从 fscarmen/warp 下载其菜单脚本，并配置本机 WireProxy SOCKS5。"
+  ui_section "安装/修复 Cloudflare WARP SOCKS5"
+  ui_note "仅安装 WireProxy 本地 SOCKS5，不创建或切换全局 WARP 网络接口。"
   ui_note "来源：${WARP_MENU_URL}"
   curl -fsSL "${WARP_MENU_URL}" -o "${warp_script}" || die "无法下载 WARP 安装脚本。"
-
-  if warp_network_is_installed; then
-    ui_note "检测到已有 WARP 网络接口，跳过重复执行 warp ${family}。"
-  else
-    run_warp_menu_command "${warp_script}" "${family}" || die "WARP 网络接口安装失败（退出码：$?）。"
-  fi
 
   if wireproxy_is_running; then
     ui_note "检测到 WireProxy SOCKS5 已在运行，直接复用。"
   elif wireproxy_is_installed; then
     ui_note "检测到已安装但未运行的 WireProxy，正在启动。"
-    run_warp_menu_command "${warp_script}" y || die "WireProxy SOCKS5 启动失败（退出码：$?）。"
+    run_warp_menu_command "${warp_script}" y || true
+    wireproxy_is_running || die "WireProxy SOCKS5 启动失败。请查看 systemctl status wireproxy --no-pager。"
   else
     ui_note "正在安装并启动 WireProxy SOCKS5 服务，供 Xray 的 WARP 出站使用。"
-    run_warp_menu_command "${warp_script}" w || die "WireProxy SOCKS5 安装失败（退出码：$?）。"
+    run_warp_menu_command "${warp_script}" w || true
+    wireproxy_is_installed || die "WireProxy SOCKS5 安装失败。请查看 systemctl status wireproxy --no-pager。"
   fi
 
-  if port="$(warp_detect_socks_port)"; then
+  if port="$(wait_for_warp_socks)"; then
     update_warp_state true "127.0.0.1" "${port}" '["openai"]' '[]'
     rebuild_config_from_state
     restart_xray
     log "WARP SOCKS5 已验证：127.0.0.1:${port}；已默认启用 OpenAI 分流。"
   else
-    die "WireProxy 未提供可用 SOCKS5。请执行 warp w 安装或检查 WireProxy 服务后重试。"
+    die "WireProxy 未在 15 秒内提供可用 SOCKS5。请查看 systemctl status wireproxy --no-pager 后重试。"
   fi
 }
 
