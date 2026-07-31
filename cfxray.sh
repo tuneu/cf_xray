@@ -1705,8 +1705,20 @@ run_warp_menu_command() {
 
   set +o pipefail
   case "${command}" in
-    w) printf '1\n' | bash "${warp_script}" "${command}" ;;
-    *) yes '' | bash "${warp_script}" "${command}" ;;
+    w)
+      if command -v timeout >/dev/null 2>&1; then
+        printf '1\n1\n' | timeout 300 bash "${warp_script}" "${command}"
+      else
+        printf '1\n1\n' | bash "${warp_script}" "${command}"
+      fi
+      ;;
+    *)
+      if command -v timeout >/dev/null 2>&1; then
+        yes '' | timeout 300 bash "${warp_script}" "${command}"
+      else
+        yes '' | bash "${warp_script}" "${command}"
+      fi
+      ;;
   esac
   status=$?
   set -o pipefail
