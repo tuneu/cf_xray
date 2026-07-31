@@ -1647,11 +1647,19 @@ validate_warp_domain() {
 warp_socks_reachable() {
   local host="$1"
   local port="$2"
+  local attempts=3
 
   command -v curl >/dev/null 2>&1 || return 1
-  curl --fail --silent --max-time 12 \
-    --proxy "socks5h://${host}:${port}" \
-    https://www.cloudflare.com/cdn-cgi/trace >/dev/null 2>&1
+  while (( attempts > 0 )); do
+    if curl --fail --silent --max-time 12 \
+      --proxy "socks5h://${host}:${port}" \
+      https://www.cloudflare.com/cdn-cgi/trace >/dev/null 2>&1; then
+      return 0
+    fi
+    attempts=$((attempts - 1))
+    (( attempts > 0 )) && sleep 1
+  done
+  return 1
 }
 
 wireproxy_is_installed() {
@@ -1740,12 +1748,47 @@ wait_for_warp_socks() {
   return 1
 }
 
+restart_wireproxy_service() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl restart wireproxy 2>/dev/null || systemctl restart wireproxy.service 2>/dev/null || return 1
+    return 0
+  fi
+  return 1
+}
+
+ensure_warp_socks_ready() {
+  local port
+
+  if port="$(wait_for_warp_socks)"; then
+    printf '%s' "${port}"
+    return 0
+  fi
+
+  if ! wireproxy_is_installed; then
+    return 1
+  fi
+
+  if wireproxy_is_running; then
+    ui_note "WireProxy 正在运行，但 SOCKS5 暂时不可用，正在重启并重试。" >&2
+  else
+    ui_note "检测到 WireProxy 未运行，正在尝试恢复 SOCKS5。" >&2
+  fi
+
+  restart_wireproxy_service || return 1
+  if port="$(wait_for_warp_socks)"; then
+    printf '%s' "${port}"
+    return 0
+  fi
+  return 1
+}
+
 show_warp_status() {
   local enabled="false"
   local host="127.0.0.1"
   local port="40000"
   local groups=""
   local domains=""
+  local socks_status
 
   ensure_state
   enabled="$(jq -r '.warp.enabled // false' "${STATE_FILE}")"
@@ -1754,10 +1797,16 @@ show_warp_status() {
   groups="$(jq -r '(.warp.preset_groups // []) | if length == 0 then "无" else join("、") end' "${STATE_FILE}")"
   domains="$(jq -r '(.warp.custom_domains // []) | if length == 0 then "无" else join("、") end' "${STATE_FILE}")"
 
+  if warp_socks_reachable "${host}" "${port}"; then
+    socks_status="$(printf '%b可用%b' "${green}" "${plain}")"
+  else
+    socks_status="$(printf '%b不可用%b' "${red}" "${plain}")"
+  fi
+
   ui_title "WARP 出站与分流" "仅命中所选域名的流量经本地 WARP SOCKS5 转发。"
   ui_kv "Xray 分流" "${enabled}"
   ui_kv "SOCKS5 地址" "${host}:${port}"
-  ui_kv "SOCKS5 连通性" "$(warp_socks_reachable "${host}" "${port}" && printf '%b可用%b' "${green}" "${plain}" || printf '%b不可用%b' "${red}" "${plain}")"
+  ui_kv "SOCKS5 连通性" "${socks_status}"
   ui_kv "预设站点组" "${groups}"
   ui_kv "自定义域名" "${domains}"
 }
@@ -1788,10 +1837,13 @@ install_warp_socks() {
     wireproxy_is_installed || die "WireProxy SOCKS5 安装失败。请查看 systemctl status wireproxy --no-pager。"
   fi
 
-  if port="$(wait_for_warp_socks)"; then
+  if port="$(ensure_warp_socks_ready)"; then
     update_warp_state true "127.0.0.1" "${port}" '["openai"]' '[]'
     rebuild_config_from_state
     restart_xray
+    if ! ensure_warp_socks_ready >/dev/null; then
+      die "Xray 已写入 WARP 分流，但 WireProxy SOCKS5 在重启后不可用。请查看 systemctl status wireproxy --no-pager。"
+    fi
     log "WARP SOCKS5 已验证：127.0.0.1:${port}；已默认启用 OpenAI 分流。"
   else
     die "WireProxy 未在 15 秒内提供可用 SOCKS5。请查看 systemctl status wireproxy --no-pager 后重试。"
@@ -2729,6 +2781,7 @@ configure_warp_domains() {
   local domains_json
   local selection
   local domain
+  local port
 
   ensure_state
   groups_json="$(jq -c '.warp.preset_groups // []' "${STATE_FILE}")"
@@ -2755,6 +2808,16 @@ configure_warp_domains() {
     "${groups_json}" "${domains_json}"
   rebuild_config_from_state
   restart_xray
+  if port="$(ensure_warp_socks_ready)"; then
+    update_warp_state "$(jq -r '.warp.enabled // false' "${STATE_FILE}")" \
+      "127.0.0.1" \
+      "${port}" \
+      "${groups_json}" \
+      "${domains_json}"
+    log "分流站点已更新；WARP SOCKS5 可用：127.0.0.1:${port}"
+  else
+    warn "分流站点已写入 Xray，但 WARP SOCKS5 当前不可用。请选择“安装/修复 WARP”或检查 systemctl status wireproxy --no-pager。"
+  fi
 }
 
 cmd_warp() {
@@ -2801,9 +2864,11 @@ cmd_warp() {
         ;;
       4) configure_warp_domains ;;
       5)
-        host="$(jq -r '.warp.socks_host // "127.0.0.1"' "${STATE_FILE}")"
-        port="$(jq -r '.warp.socks_port // 40000' "${STATE_FILE}")"
-        warp_socks_reachable "${host}" "${port}" && log "WARP SOCKS5 可用：${host}:${port}" || warn "WARP SOCKS5 不可用：${host}:${port}"
+        if port="$(ensure_warp_socks_ready)"; then
+          log "WARP SOCKS5 可用：127.0.0.1:${port}"
+        else
+          warn "WARP SOCKS5 不可用。请选择“安装/修复 WARP”或检查 systemctl status wireproxy --no-pager。"
+        fi
         ;;
       6) uninstall_warp ;;
       0) return ;;
