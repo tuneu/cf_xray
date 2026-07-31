@@ -1649,13 +1649,51 @@ warp_socks_reachable() {
   local port="$2"
 
   command -v curl >/dev/null 2>&1 || return 1
-  curl --fail --silent --show-error --max-time 12 \
+  curl --fail --silent --max-time 12 \
     --proxy "socks5h://${host}:${port}" \
-    https://www.cloudflare.com/cdn-cgi/trace >/dev/null
+    https://www.cloudflare.com/cdn-cgi/trace >/dev/null 2>&1
+}
+
+warp_network_is_installed() {
+  [[ -s /etc/wireguard/warp.conf ]] \
+    || systemctl list-unit-files 'wg-quick@warp.service' --no-legend 2>/dev/null | grep -q '^wg-quick@warp\.service'
+}
+
+wireproxy_is_installed() {
+  command -v wireproxy >/dev/null 2>&1 || [[ -s /etc/wireguard/proxy.conf ]]
+}
+
+wireproxy_is_running() {
+  systemctl --quiet is-active wireproxy 2>/dev/null \
+    || systemctl --quiet is-active wireproxy.service 2>/dev/null \
+    || ss -lntp 2>/dev/null | grep -q 'wireproxy'
+}
+
+wireproxy_listening_port() {
+  local line
+  local port
+
+  while IFS= read -r line; do
+    if [[ "${line}" =~ :([0-9]{1,5})[[:space:]].*wireproxy ]]; then
+      port="${BASH_REMATCH[1]}"
+      validate_port_number "${port}" && {
+        printf '%s' "${port}"
+        return 0
+      }
+    fi
+  done < <(ss -lntp 2>/dev/null)
+
+  return 1
 }
 
 warp_detect_socks_port() {
   local port
+
+  if port="$(wireproxy_listening_port)" && warp_socks_reachable "127.0.0.1" "${port}"; then
+    printf '%s' "${port}"
+    return 0
+  fi
+
   for port in 40000 40001 1080; do
     if warp_socks_reachable "127.0.0.1" "${port}"; then
       printf '%s' "${port}"
@@ -1663,6 +1701,21 @@ warp_detect_socks_port() {
     fi
   done
   return 1
+}
+
+run_warp_menu_command() {
+  local warp_script="$1"
+  local command="$2"
+  local status
+
+  set +o pipefail
+  if yes '' | bash "${warp_script}" "${command}"; then
+    status=0
+  else
+    status=$?
+  fi
+  set -o pipefail
+  return "${status}"
 }
 
 show_warp_status() {
@@ -1701,11 +1754,26 @@ install_warp_socks() {
     family=4
   fi
 
-  ui_section "安装 Cloudflare WARP"
-  ui_note "将从 fscarmen/warp 下载其菜单脚本，并为当前网络补足 IPv${family} 出站。"
+  ui_section "安装/修复 Cloudflare WARP"
+  ui_note "将从 fscarmen/warp 下载其菜单脚本，并配置本机 WireProxy SOCKS5。"
   ui_note "来源：${WARP_MENU_URL}"
   curl -fsSL "${WARP_MENU_URL}" -o "${warp_script}" || die "无法下载 WARP 安装脚本。"
-  yes '' | bash "${warp_script}" "${family}" || die "WARP 安装脚本执行失败。"
+
+  if warp_network_is_installed; then
+    ui_note "检测到已有 WARP 网络接口，跳过重复执行 warp ${family}。"
+  else
+    run_warp_menu_command "${warp_script}" "${family}" || die "WARP 网络接口安装失败（退出码：$?）。"
+  fi
+
+  if wireproxy_is_running; then
+    ui_note "检测到 WireProxy SOCKS5 已在运行，直接复用。"
+  elif wireproxy_is_installed; then
+    ui_note "检测到已安装但未运行的 WireProxy，正在启动。"
+    run_warp_menu_command "${warp_script}" y || die "WireProxy SOCKS5 启动失败（退出码：$?）。"
+  else
+    ui_note "正在安装并启动 WireProxy SOCKS5 服务，供 Xray 的 WARP 出站使用。"
+    run_warp_menu_command "${warp_script}" w || die "WireProxy SOCKS5 安装失败（退出码：$?）。"
+  fi
 
   if port="$(warp_detect_socks_port)"; then
     update_warp_state true "127.0.0.1" "${port}" '["openai"]' '[]'
@@ -1713,8 +1781,29 @@ install_warp_socks() {
     restart_xray
     log "WARP SOCKS5 已验证：127.0.0.1:${port}；已默认启用 OpenAI 分流。"
   else
-    die "未能在候选端口 40000、40001、1080 验证 WARP SOCKS5。请在 WARP 菜单确认 SOCKS5 已开启后重试。"
+    die "WireProxy 未提供可用 SOCKS5。请执行 warp w 安装或检查 WireProxy 服务后重试。"
   fi
+}
+
+uninstall_warp() {
+  local warp_script
+  local groups_json
+  local domains_json
+
+  need_root
+  ensure_state
+  confirm "确认卸载 WARP 网络接口和 WireProxy SOCKS5 吗？这会中断所有正在经 WARP 出站的流量" "n" || return 0
+  tmp_dir="${tmp_dir:-$(mktemp -d)}"
+  warp_script="${tmp_dir}/warp-menu.sh"
+  curl -fsSL "${WARP_MENU_URL}" -o "${warp_script}" || die "无法下载 WARP 安装脚本。"
+
+  groups_json="$(jq -c '.warp.preset_groups // []' "${STATE_FILE}")"
+  domains_json="$(jq -c '.warp.custom_domains // []' "${STATE_FILE}")"
+  update_warp_state false "127.0.0.1" 40000 "${groups_json}" "${domains_json}"
+  rebuild_config_from_state
+  restart_xray
+  run_warp_menu_command "${warp_script}" u || die "Xray 已停止使用 WARP，但 WARP 卸载脚本失败（退出码：$?）。可手动执行 warp u 完成清理。"
+  log "WARP 网络接口与 WireProxy SOCKS5 已卸载，Xray 分流已关闭。"
 }
 
 update_state_ws_metadata() {
@@ -2097,22 +2186,24 @@ build_config_from_state_to_file() {
             else empty
             end
         ],
-        outbounds: [
-          { protocol: "freedom", tag: "direct" },
-          { protocol: "blackhole", tag: "block" }
-        ]
-        + (if $state.warp.enabled == true then [
-            {
-              protocol: "socks",
-              tag: "warp",
-              settings: {
-                servers: [{
-                  address: ($state.warp.socks_host // "127.0.0.1"),
-                  port: ($state.warp.socks_port // 40000)
-                }]
+        outbounds: (
+          [
+            { protocol: "freedom", tag: "direct" },
+            { protocol: "blackhole", tag: "block" }
+          ]
+          + (if $state.warp.enabled == true then [
+              {
+                protocol: "socks",
+                tag: "warp",
+                settings: {
+                  servers: [{
+                    address: ($state.warp.socks_host // "127.0.0.1"),
+                    port: ($state.warp.socks_port // 40000)
+                  }]
+                }
               }
-            }
-          ] else [] end),
+            ] else [] end)
+        ),
         dns: {
           servers: [
             "1.1.1.1",
@@ -2670,6 +2761,7 @@ cmd_warp() {
     ui_option "3" "停用分流" "不卸载 WARP，仅移除 Xray 路由"
     ui_option "4" "管理分流站点"
     ui_option "5" "测试 WARP SOCKS5"
+    ui_option "6" "卸载 WARP" "先撤销 Xray 分流，再卸载 WARP 与 WireProxy"
     ui_option "0" "返回主菜单"
     choice="$(prompt "请选择")"
     case "${choice}" in
@@ -2700,6 +2792,7 @@ cmd_warp() {
         port="$(jq -r '.warp.socks_port // 40000' "${STATE_FILE}")"
         warp_socks_reachable "${host}" "${port}" && log "WARP SOCKS5 可用：${host}:${port}" || warn "WARP SOCKS5 不可用：${host}:${port}"
         ;;
+      6) uninstall_warp ;;
       0) return ;;
       *) warn "未知选项：${choice}" ;;
     esac
