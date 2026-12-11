@@ -78,6 +78,20 @@ xray_update_state_cache=""
 CLOUDFLARE_WS_TLS_PORTS="443 8443 2053 2083 2087 2096"
 UI_LINE="----------------------------------------------------------------------"
 
+# 主菜单编号的唯一来源：菜单显示、case 分支和状态提示都引用这些常量。
+MENU_INSTALL=1
+MENU_LIST=2
+MENU_ADD=3
+MENU_MODIFY=4
+MENU_DELETE=5
+MENU_LINKS=6
+MENU_RESTART=7
+MENU_UPDATE=8
+MENU_WARP=9
+MENU_UNINSTALL=10
+MENU_DELETE_ALL=11
+MENU_EXIT=0
+
 ui_line() {
   printf '%b%s%b\n' "${dim}" "${UI_LINE}" "${plain}"
 }
@@ -685,13 +699,17 @@ xray_update_status_text() {
 
   case "${xray_update_state_cache}" in
     available)
-      printf '%b%s -> %s，可选择 9 更新%b' "${yellow}" "${xray_current_version_cache}" "${xray_latest_version_cache}" "${plain}"
+      printf '%b%s -> %s，可选择 %s 更新%b' "${yellow}" "${xray_current_version_cache}" "${xray_latest_version_cache}" "${MENU_UPDATE}" "${plain}"
       ;;
     latest)
       printf '%b%s 已是最新%b' "${green}" "${xray_current_version_cache}" "${plain}"
       ;;
     not-installed)
-      printf '%b未安装，可选择 1 安装%b' "${dim}" "${plain}"
+      if state_exists && (( $(node_count) > 0 )); then
+        printf '%b未安装，可选择 %s 安装 Xray Core%b' "${dim}" "${MENU_UPDATE}" "${plain}"
+      else
+        printf '%b未安装，可选择 %s 安装%b' "${dim}" "${MENU_INSTALL}" "${plain}"
+      fi
       ;;
     *)
       if [[ -n "${xray_current_version_cache}" ]]; then
@@ -772,6 +790,7 @@ port_in_use() {
 ask_port() {
   local label="$1"
   local default="$2"
+  local allowed_port="${3:-}"
   local value
   local prompt_label="${label}"
 
@@ -784,7 +803,7 @@ ask_port() {
       continue
     fi
 
-    if port_in_use "${value}"; then
+    if [[ "${value}" != "${allowed_port}" ]] && port_in_use "${value}"; then
       warn "端口 ${value} 当前已被监听。"
       if ! confirm "仍然继续使用这个端口吗" "n"; then
         continue
@@ -1322,7 +1341,7 @@ select_protocols() {
 
   ui_section "选择节点类型"
   ui_note "多个选项可用逗号或空格分隔，例如 1,3。"
-  ui_option "1" "VLESS XHTTP TLS" "经 Cloudflare CDN 回源，Loon 暂不支持"
+  ui_option "1" "VLESS XHTTP TLS" "经 Cloudflare CDN 回源，Loon 已支持"
   ui_option "2" "VLESS WS TLS" "经 Cloudflare CDN 回源"
   ui_option "3" "VMess WS TLS" "经 Cloudflare CDN 回源"
   ui_option "4" "VLESS Reality Vision" "直连 TCP，不走 CDN"
@@ -1819,6 +1838,10 @@ show_warp_status() {
 install_warp_socks() {
   local warp_script
   local port
+  local enabled
+  local groups_json
+  local domains_json
+  local configured=0
 
   need_root
   command -v curl >/dev/null 2>&1 || die "安装 WARP 需要 curl。"
@@ -1842,14 +1865,32 @@ install_warp_socks() {
     wireproxy_is_installed || die "WireProxy SOCKS5 安装失败。请查看 systemctl status wireproxy --no-pager。"
   fi
 
+  ensure_state
+  enabled="$(jq -r '.warp.enabled // false' "${STATE_FILE}")"
+  groups_json="$(jq -c '.warp.preset_groups // []' "${STATE_FILE}")"
+  domains_json="$(jq -c '.warp.custom_domains // []' "${STATE_FILE}")"
+
+  # 已有分流配置时原样保留；只有从未配置过时才使用默认的 OpenAI 规则。
+  if [[ "${enabled}" != "true" && "${groups_json}" == "[]" && "${domains_json}" == "[]" ]]; then
+    enabled="true"
+    groups_json='["openai"]'
+    domains_json='[]'
+  else
+    configured=1
+  fi
+
   if port="$(ensure_warp_socks_ready)"; then
-    update_warp_state true "127.0.0.1" "${port}" '["openai"]' '[]'
+    update_warp_state "${enabled}" "127.0.0.1" "${port}" "${groups_json}" "${domains_json}"
     rebuild_config_from_state
     restart_xray
     if ! ensure_warp_socks_ready >/dev/null; then
       die "Xray 已写入 WARP 分流，但 WireProxy SOCKS5 在重启后不可用。请查看 systemctl status wireproxy --no-pager。"
     fi
-    log "WARP SOCKS5 已验证：127.0.0.1:${port}；已默认启用 OpenAI 分流。"
+    if (( configured )); then
+      log "WARP SOCKS5 已验证：127.0.0.1:${port}；已保留现有分流配置。"
+    else
+      log "WARP SOCKS5 已验证：127.0.0.1:${port}；已默认启用 OpenAI 分流。"
+    fi
   else
     die "WireProxy 未在 15 秒内提供可用 SOCKS5。请查看 systemctl status wireproxy --no-pager 后重试。"
   fi
@@ -2384,6 +2425,10 @@ node_display_name_from_json() {
   esac
 }
 
+state_ws_client_addr() {
+  jq -r '(.ws.client_addr // "") as $addr | if $addr == "" then (.ws.domain // "") else $addr end' "${STATE_FILE}"
+}
+
 write_links_from_state() {
   local node_json
   local type
@@ -2418,7 +2463,7 @@ write_links_from_state() {
 
     case "${type}" in
       vless-ws-tls)
-        addr="$(format_address_for_url "$(jq -r '.ws.client_addr // .ws.domain // ""' "${STATE_FILE}")")"
+        addr="$(format_address_for_url "$(state_ws_client_addr)")"
         port="$(jq -r '.public_port // .port' <<<"${node_json}")"
         host="$(jq -r '.host' <<<"${node_json}")"
         path="$(jq -r '.path' <<<"${node_json}")"
@@ -2433,7 +2478,7 @@ write_links_from_state() {
         } >>"${LINKS_FILE}"
         ;;
       vmess-ws-tls)
-        addr="$(jq -r '.ws.client_addr // .ws.domain // ""' "${STATE_FILE}")"
+        addr="$(state_ws_client_addr)"
         port="$(jq -r '.public_port // .port' <<<"${node_json}")"
         host="$(jq -r '.host' <<<"${node_json}")"
         path="$(jq -r '.path' <<<"${node_json}")"
@@ -2454,7 +2499,7 @@ write_links_from_state() {
         } >>"${LINKS_FILE}"
         ;;
       vless-xhttp-tls)
-        addr="$(format_address_for_url "$(jq -r '.ws.client_addr // .ws.domain // ""' "${STATE_FILE}")")"
+        addr="$(format_address_for_url "$(state_ws_client_addr)")"
         port="$(jq -r '.public_port // .port' <<<"${node_json}")"
         host="$(jq -r '.host' <<<"${node_json}")"
         path="$(jq -r '.path' <<<"${node_json}")"
@@ -2970,7 +3015,7 @@ modify_ws_node() {
   esac
 
   ui_section "修改 ${label} TLS"
-  new_port="$(ask_port "连接到服务器的端口，也就是重写到的端口" "${current_port}")"
+  new_port="$(ask_port "连接到服务器的端口，也就是重写到的端口" "${current_port}" "${current_port}")"
   new_public_port="${current_public_port}"
   new_path="$(ask_ws_path "${label}" "${current_path}")"
   new_host="$(ask_domain "${label} Host/SNI" "${current_host}")"
@@ -2982,8 +3027,6 @@ modify_ws_node() {
     configure_certificate
     update_state_ws_metadata
     sync_ws_public_port_in_state
-    new_public_port="${ws_client_port}"
-  elif [[ -n "${ws_client_port:-}" ]]; then
     new_public_port="${ws_client_port}"
   fi
 
@@ -3030,7 +3073,7 @@ modify_reality_node() {
   ui_section "修改 Reality Vision"
   new_addr="$(prompt "Reality 客户端连接地址/IP" "${current_addr}")"
   [[ -n "${new_addr}" ]] || die "Reality 客户端连接地址不能为空。"
-  new_port="$(ask_port "Reality" "${current_port}")"
+  new_port="$(ask_port "Reality" "${current_port}" "${current_port}")"
   target_input="$(prompt "Reality 目标域名，可带端口" "${current_target}:${current_target_port}")"
   parse_reality_target "${target_input}"
   new_short_id="$(ask_short_id "${current_short_id}")"
@@ -3163,17 +3206,65 @@ cmd_update_xray() {
 }
 
 cmd_uninstall() {
+  local remove_script
+  local cert_backup=""
+  local delete_certs=0
+
   need_root
-  ui_title "卸载 Xray" "将调用官方脚本移除 Xray，并删除状态、链接和配置目录。"
-  confirm "确认卸载 Xray，并移除状态文件、链接文件和配置目录 ${CONFIG_DIR} 吗" "y" || die "已取消。"
+  ui_title "卸载 Xray" "将调用官方脚本移除 Xray，并清理状态、链接和配置；证书目录可单独保留。"
+  confirm "确认卸载 Xray，并移除状态文件、链接文件和 Xray 配置（证书目录单独确认）吗" "n" || die "已取消。"
 
-  if [[ -x /usr/local/bin/xray ]]; then
-    bash -c "$(curl -fsSL "${XRAY_INSTALL_URL}")" @ remove || true
+  if [[ -d "${CERT_DIR}" ]]; then
+    if confirm "是否一并删除证书目录 ${CERT_DIR}" "y"; then
+      delete_certs=1
+    else
+      tmp_dir="${tmp_dir:-$(mktemp -d)}"
+      cert_backup="${tmp_dir}/cert-backup"
+      mkdir -p "${cert_backup}"
+      cp -a "${CERT_DIR}" "${cert_backup}/certs"
+    fi
+  else
+    delete_certs=1
   fi
-  rm -f "${STATE_FILE}" "${LINKS_FILE}"
-  rm -rf "${CONFIG_DIR}"
 
-  warn "已移除状态文件、链接文件和配置目录 ${CONFIG_DIR}。"
+  if find_xray_bin >/dev/null 2>&1; then
+    command -v curl >/dev/null 2>&1 || die "卸载 Xray 需要 curl；已保留状态、配置和证书。"
+    tmp_dir="${tmp_dir:-$(mktemp -d)}"
+    remove_script="${tmp_dir}/xray-install-release.sh"
+    if ! curl -fsSL --connect-timeout 5 --max-time 30 "${XRAY_INSTALL_URL}" -o "${remove_script}"; then
+      if [[ -n "${cert_backup}" ]]; then
+        mkdir -p "${CERT_DIR}"
+        cp -a "${cert_backup}/certs/." "${CERT_DIR}/"
+      fi
+      die "无法下载 Xray 官方卸载脚本；已保留状态、配置和证书。请检查网络后重试。"
+    fi
+    if ! bash "${remove_script}" remove; then
+      if [[ -n "${cert_backup}" ]]; then
+        mkdir -p "${CERT_DIR}"
+        cp -a "${cert_backup}/certs/." "${CERT_DIR}/"
+      fi
+      die "Xray 官方卸载脚本执行失败；已保留状态、配置和证书。请检查上方输出后重试。"
+    fi
+  fi
+
+  rm -f "${STATE_FILE}" "${LINKS_FILE}"
+  if (( delete_certs )); then
+    rm -rf "${CONFIG_DIR}"
+  else
+    if [[ -n "${cert_backup}" && -d "${cert_backup}/certs" ]]; then
+      mkdir -p "${CERT_DIR}"
+      cp -a "${cert_backup}/certs/." "${CERT_DIR}/"
+    fi
+    if [[ -d "${CONFIG_DIR}" ]]; then
+      find "${CONFIG_DIR}" -mindepth 1 -maxdepth 1 ! -name "$(basename "${CERT_DIR}")" -exec rm -rf -- {} + 2>/dev/null || true
+    fi
+  fi
+
+  if (( delete_certs )); then
+    warn "已移除状态文件、链接文件和配置目录 ${CONFIG_DIR}。"
+  else
+    warn "已移除状态文件和链接文件；配置已清理，证书保留在 ${CERT_DIR}。"
+  fi
 }
 
 print_usage() {
@@ -3181,7 +3272,7 @@ print_usage() {
 Cloudflare Xray Node 管理脚本
 
 用法：
-  install.sh [command]
+  cfxray.sh [command]
 
 命令：
   menu        打开交互菜单，默认命令
@@ -3217,38 +3308,38 @@ show_menu() {
 
     echo
     ui_group "节点管理"
-    ui_option "1" "安装/重新初始化"
-    ui_option "2" "查看节点"
-    ui_option "3" "新增节点"
-    ui_option "4" "修改节点"
-    ui_option "5" "删除节点"
+    ui_option "${MENU_INSTALL}" "安装/重新初始化"
+    ui_option "${MENU_LIST}" "查看节点"
+    ui_option "${MENU_ADD}" "新增节点"
+    ui_option "${MENU_MODIFY}" "修改节点"
+    ui_option "${MENU_DELETE}" "删除节点"
 
     echo
     ui_group "服务管理"
-    ui_option "6" "显示节点链接"
-    ui_option "7" "重启 Xray"
-    ui_option "8" "更新 Xray"
-    ui_option "9" "WARP 出站与分流" "安装、状态与站点规则"
+    ui_option "${MENU_LINKS}" "显示节点链接"
+    ui_option "${MENU_RESTART}" "重启 Xray"
+    ui_option "${MENU_UPDATE}" "更新 Xray"
+    ui_option "${MENU_WARP}" "WARP 出站与分流" "安装、状态与站点规则"
 
     echo
     ui_group "危险操作"
-    ui_option "10" "卸载"
-    ui_option "11" "清空所有节点"
-    ui_option "0" "退出"
+    ui_option "${MENU_UNINSTALL}" "卸载"
+    ui_option "${MENU_DELETE_ALL}" "清空所有节点"
+    ui_option "${MENU_EXIT}" "退出"
     choice="$(prompt "请选择")"
     case "${choice}" in
-      1) run_menu_action cmd_install ;;
-      2) run_menu_action cmd_list ;;
-      3) run_menu_action cmd_add ;;
-      4) run_menu_action cmd_modify ;;
-      5) run_menu_action cmd_delete ;;
-      6) run_menu_action cmd_links ;;
-      7) run_menu_action cmd_restart ;;
-      8) run_menu_action cmd_update_xray ;;
-      9) run_menu_action_immediate cmd_warp ;;
-      10) run_menu_action cmd_uninstall ;;
-      11) run_menu_action cmd_delete_all ;;
-      0) return ;;
+      "${MENU_INSTALL}") run_menu_action cmd_install ;;
+      "${MENU_LIST}") run_menu_action cmd_list ;;
+      "${MENU_ADD}") run_menu_action cmd_add ;;
+      "${MENU_MODIFY}") run_menu_action cmd_modify ;;
+      "${MENU_DELETE}") run_menu_action cmd_delete ;;
+      "${MENU_LINKS}") run_menu_action cmd_links ;;
+      "${MENU_RESTART}") run_menu_action cmd_restart ;;
+      "${MENU_UPDATE}") run_menu_action cmd_update_xray ;;
+      "${MENU_WARP}") run_menu_action_immediate cmd_warp ;;
+      "${MENU_UNINSTALL}") run_menu_action cmd_uninstall ;;
+      "${MENU_DELETE_ALL}") run_menu_action cmd_delete_all ;;
+      "${MENU_EXIT}") return ;;
       *)
         warn "未知选项：${choice}"
         pause_for_enter
