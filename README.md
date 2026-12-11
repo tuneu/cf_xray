@@ -49,6 +49,7 @@ sudo bash cloudflare-xray-node/cfxray.sh delete
 sudo bash cloudflare-xray-node/cfxray.sh delete-all
 sudo bash cloudflare-xray-node/cfxray.sh links
 sudo bash cloudflare-xray-node/cfxray.sh restart
+sudo bash cloudflare-xray-node/cfxray.sh warp
 sudo bash cloudflare-xray-node/cfxray.sh uninstall
 ```
 
@@ -64,6 +65,7 @@ sudo bash cloudflare-xray-node/cfxray.sh uninstall
 - `delete-all`：清空所有已管理节点并重建空配置；不会删除证书文件。
 - `links`：重新生成并显示分享链接。
 - `restart`：重启 Xray 服务。
+- `warp`：管理 Cloudflare WARP SOCKS5 出站及域名分流。
 - `uninstall`：调用官方脚本移除 Xray，并删除本脚本状态和链接文件；卸载时会询问是否一并删除证书目录，回车默认删除。
 
 安装完成后，节点链接保存在：

@@ -27,6 +27,7 @@ bold='\033[1m'
 dim='\033[2m'
 plain='\033[0m'
 
+TMP_ROOT=""
 tmp_dir=""
 xray_bin=""
 uuid=""
@@ -35,7 +36,11 @@ ws_cert_file=""
 ws_key_file=""
 ws_client_addr=""
 ws_client_port=443
+reuse_ws_metadata=0
 show_qr_in_links=1
+CONFIG_BACKUP_KEEP=5
+XRAY_UPDATE_CACHE_FILE="${CXN_XRAY_UPDATE_CACHE_FILE:-${HOME:-/root}/.cache/cfxray/xray-update.json}"
+XRAY_UPDATE_CACHE_TTL="${CXN_XRAY_UPDATE_CACHE_TTL:-21600}"
 vless_ws_enabled=0
 vmess_ws_enabled=0
 vless_xhttp_enabled=0
@@ -184,11 +189,21 @@ die() {
 }
 
 cleanup() {
-  if [[ -n "${tmp_dir}" && -d "${tmp_dir}" ]]; then
+  if [[ -n "${TMP_ROOT}" && -d "${TMP_ROOT}" ]]; then
+    rm -rf "${TMP_ROOT}"
+  elif [[ -n "${tmp_dir}" && -d "${tmp_dir}" ]]; then
     rm -rf "${tmp_dir}"
   fi
 }
 trap cleanup EXIT
+
+# 整个进程只创建一个临时根目录，所有动作复用；EXIT 时统一清理。
+init_tmp_dir() {
+  if [[ -z "${TMP_ROOT}" ]]; then
+    TMP_ROOT="$(mktemp -d)"
+  fi
+  tmp_dir="${TMP_ROOT}"
+}
 
 prompt() {
   local message="$1"
@@ -291,6 +306,23 @@ check_system() {
 }
 
 install_dependencies() {
+  local command_name
+  local missing=0
+  local ca_bundle="${CXN_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
+
+  for command_name in curl wget jq qrencode openssl lsof ss unzip; do
+    if ! command -v "${command_name}" >/dev/null 2>&1; then
+      missing=1
+      break
+    fi
+  done
+  [[ -s "${ca_bundle}" ]] || missing=1
+
+  if (( ! missing )); then
+    log "基础依赖已存在，跳过 apt-get。"
+    return 0
+  fi
+
   log "安装基础依赖..."
   apt-get update
   apt-get install -y curl wget jq qrencode ca-certificates openssl lsof iproute2 coreutils unzip
@@ -604,6 +636,7 @@ install_xray() {
 
   mkdir -p "${CONFIG_DIR}" "${CERT_DIR}"
   xray_update_checked=0
+  rm -f "${XRAY_UPDATE_CACHE_FILE}" 2>/dev/null || true
 }
 
 find_xray_bin() {
@@ -686,11 +719,65 @@ refresh_xray_update_check() {
   else
     xray_update_state_cache="available"
   fi
+  save_xray_update_cache
+}
+
+load_xray_update_cache() {
+  local now
+  local checked
+  local ttl="${XRAY_UPDATE_CACHE_TTL}"
+
+  command -v jq >/dev/null 2>&1 || return 1
+  [[ "${ttl}" =~ ^[0-9]+$ ]] || return 1
+  [[ -r "${XRAY_UPDATE_CACHE_FILE}" ]] || return 1
+
+  checked="$(jq -r '.checked_at // 0' "${XRAY_UPDATE_CACHE_FILE}" 2>/dev/null || true)"
+  [[ "${checked}" =~ ^[0-9]+$ ]] || return 1
+  now="$(date +%s)"
+  (( now - checked >= 0 )) || return 1
+  (( now - checked < ttl )) || return 1
+
+  xray_current_version_cache="$(jq -r '.current // ""' "${XRAY_UPDATE_CACHE_FILE}" 2>/dev/null || true)"
+  xray_latest_version_cache="$(jq -r '.latest // ""' "${XRAY_UPDATE_CACHE_FILE}" 2>/dev/null || true)"
+  xray_update_state_cache="$(jq -r '.state // "unknown"' "${XRAY_UPDATE_CACHE_FILE}" 2>/dev/null || true)"
+  case "${xray_update_state_cache}" in
+    available|latest|not-installed|unknown) ;;
+    *) xray_update_state_cache="unknown" ;;
+  esac
+  xray_update_checked=1
+  return 0
+}
+
+save_xray_update_cache() {
+  local cache_dir
+  local now
+  local cache_tmp
+
+  command -v jq >/dev/null 2>&1 || return 0
+  cache_dir="$(dirname "${XRAY_UPDATE_CACHE_FILE}")"
+  mkdir -p "${cache_dir}" 2>/dev/null || return 0
+  now="$(date +%s)"
+  cache_tmp="$(mktemp "${cache_dir}/.xray-update.XXXXXX" 2>/dev/null)" || return 0
+  if jq -n \
+    --argjson checked_at "${now}" \
+    --arg current "${xray_current_version_cache}" \
+    --arg latest "${xray_latest_version_cache}" \
+    --arg state "${xray_update_state_cache}" \
+    '{checked_at: $checked_at, current: $current, latest: $latest, state: $state}' \
+    >"${cache_tmp}" 2>/dev/null; then
+    chmod 600 "${cache_tmp}" 2>/dev/null || true
+    mv "${cache_tmp}" "${XRAY_UPDATE_CACHE_FILE}" 2>/dev/null || rm -f "${cache_tmp}"
+  else
+    rm -f "${cache_tmp}"
+  fi
+  return 0
 }
 
 ensure_xray_update_check() {
   if (( ! xray_update_checked )); then
-    refresh_xray_update_check
+    if ! load_xray_update_cache; then
+      refresh_xray_update_check
+    fi
   fi
 }
 
@@ -937,50 +1024,6 @@ ask_ws_path() {
     fi
     warn "Path 必须以 / 开头，不能只填 /，也不能包含空白字符。"
   done
-}
-
-ask_ws_public_port() {
-  local label="$1"
-  local listen_port="$2"
-  local default_port="${3:-$listen_port}"
-  local value
-
-  while true; do
-    value="$(prompt "${label} 客户端公开端口，回车使用实际监听端口；如已配置 Cloudflare Origin Rule，可填 443/8443/2053/2083/2087/2096" "${default_port}")"
-    if ! validate_port_number "${value}"; then
-      warn "公开端口必须是 1-65535 的数字。"
-      continue
-    fi
-
-    if [[ "${value}" != "${listen_port}" ]]; then
-      if is_cloudflare_ws_tls_port "${value}"; then
-        warn "已为 ${label} 指定公开端口 ${value}。请确认你已经在 Cloudflare Origin Rule 或其他前置代理中把 ${value} 回源到 ${listen_port}。"
-      else
-        warn "公开端口 ${value} 与实际监听端口 ${listen_port} 不一致，且不是 Cloudflare 常用 HTTPS 代理端口。"
-      fi
-
-      if ! confirm "继续使用公开端口 ${value} 吗" "n"; then
-        continue
-      fi
-    fi
-
-    printf '%s' "${value}"
-    return
-  done
-}
-
-resolve_ws_public_port() {
-  local label="$1"
-  local listen_port="$2"
-  local current_port="${3:-}"
-  local default_port="${current_port:-$listen_port}"
-
-  if [[ "${default_port}" == "${listen_port}" ]] && is_cloudflare_ws_tls_port "${listen_port}"; then
-    printf '%s' "${listen_port}"
-    return
-  fi
-
-  ask_ws_public_port "${label}" "${listen_port}" "${default_port}"
 }
 
 generate_random_ws_path() {
@@ -1338,29 +1381,46 @@ select_protocols() {
   local selected
   local item
   local prompt_text
+  local valid
 
-  ui_section "选择节点类型"
-  ui_note "多个选项可用逗号或空格分隔，例如 1,3。"
-  ui_option "1" "VLESS XHTTP TLS" "经 Cloudflare CDN 回源，Loon 已支持"
-  ui_option "2" "VLESS WS TLS" "经 Cloudflare CDN 回源"
-  ui_option "3" "VMess WS TLS" "经 Cloudflare CDN 回源"
-  ui_option "4" "VLESS Reality Vision" "直连 TCP，不走 CDN"
-  prompt_text="$(printf '%b%s%b: ' "${cyan}" "选择 [1,2,3,4，回车默认1,4]" "${plain}")"
-  read -r -p "${prompt_text}" selected
-  selected="${selected:-1,4}"
+  while true; do
+    ui_section "选择节点类型"
+    ui_note "多个选项可用逗号或空格分隔，例如 1,3。"
+    ui_option "1" "VLESS XHTTP TLS" "经 Cloudflare CDN 回源，Loon 已支持"
+    ui_option "2" "VLESS WS TLS" "经 Cloudflare CDN 回源"
+    ui_option "3" "VMess WS TLS" "经 Cloudflare CDN 回源"
+    ui_option "4" "VLESS Reality Vision" "直连 TCP，不走 CDN"
+    prompt_text="$(printf '%b%s%b: ' "${cyan}" "选择 [1,2,3,4，回车默认1,4]" "${plain}")"
+    read -r -p "${prompt_text}" selected
+    selected="${selected:-1,4}"
 
-  selected="${selected//,/ }"
-  for item in ${selected}; do
-    case "${item}" in
-      1) vless_xhttp_enabled=1 ;;
-      2) vless_ws_enabled=1 ;;
-      3) vmess_ws_enabled=1 ;;
-      4) reality_enabled=1 ;;
-      *) die "未知选项：${item}" ;;
-    esac
+    selected="${selected//,/ }"
+    vless_ws_enabled=0
+    vmess_ws_enabled=0
+    vless_xhttp_enabled=0
+    reality_enabled=0
+    valid=1
+
+    for item in ${selected}; do
+      case "${item}" in
+        1) vless_xhttp_enabled=1 ;;
+        2) vless_ws_enabled=1 ;;
+        3) vmess_ws_enabled=1 ;;
+        4) reality_enabled=1 ;;
+        *) warn "未知选项：${item}"; valid=0; break ;;
+      esac
+    done
+
+    if (( ! valid )); then
+      ui_note "请重新选择，多个选项用逗号或空格分隔。"
+      continue
+    fi
+    if (( ! vless_ws_enabled && ! vmess_ws_enabled && ! vless_xhttp_enabled && ! reality_enabled )); then
+      warn "至少需要选择一个节点。"
+      continue
+    fi
+    return 0
   done
-
-  (( vless_ws_enabled || vmess_ws_enabled || vless_xhttp_enabled || reality_enabled )) || die "至少需要选择一个节点。"
 }
 
 detect_public_ip() {
@@ -1459,9 +1519,13 @@ collect_ws_settings() {
     ui_section "CDN TLS 节点"
     ui_note "用于 Cloudflare CDN 回源。domain/Host/SNI 通常填写已接入 Cloudflare 的域名。"
     ui_note "客户端公开端口会写入分享链接；源站监听端口用于 Xray inbound。"
-    ws_domain="$(ask_domain "请输入已接入 Cloudflare 的域名" "${ws_domain}")"
-    ws_client_addr="$(prompt "客户端连接地址，可填优选域名/IP" "${DEFAULT_WS_CLIENT_ADDR}")"
-    ws_client_port="$(ask_ws_client_port "${ws_client_port:-443}")"
+    if (( reuse_ws_metadata )); then
+      ui_note "沿用当前域名 ${ws_domain}、客户端地址 ${ws_client_addr}、客户端端口 ${ws_client_port} 和证书。"
+    else
+      ws_domain="$(ask_domain "请输入已接入 Cloudflare 的域名" "${ws_domain}")"
+      ws_client_addr="$(prompt "客户端连接地址，可填优选域名/IP" "${DEFAULT_WS_CLIENT_ADDR}")"
+      ws_client_port="$(ask_ws_client_port "${ws_client_port:-443}")"
+    fi
 
     if (( vless_ws_enabled )); then
       ui_group "VLESS WS TLS"
@@ -1493,7 +1557,9 @@ collect_ws_settings() {
       vmess_ws_tag="vmess-ws-tls-${vmess_ws_port}"
     fi
 
-    if [[ -n "${ws_cert_file}" && -n "${ws_key_file}" && -s "${ws_cert_file}" && -s "${ws_key_file}" ]]; then
+    if (( reuse_ws_metadata )); then
+      validate_cert_pair "${ws_cert_file}" "${ws_key_file}"
+    elif [[ -n "${ws_cert_file}" && -n "${ws_key_file}" && -s "${ws_cert_file}" && -s "${ws_key_file}" ]]; then
       cert_label="${ws_cert_file} / ${ws_key_file}"
       if confirm "检测到已有证书配置，继续使用 ${cert_label} 吗" "y"; then
         validate_cert_pair "${ws_cert_file}" "${ws_key_file}"
@@ -1621,21 +1687,6 @@ warp_is_enabled() {
   state_exists && jq -e '.warp.enabled == true' "${STATE_FILE}" >/dev/null 2>&1
 }
 
-warp_preset_domains_json() {
-  jq -c '
-    def preset_domains:
-      {
-        openai: ["geosite:openai"],
-        netflix: ["geosite:netflix"],
-        google: ["geosite:google"],
-        youtube: ["geosite:youtube"],
-        telegram: ["geosite:telegram"],
-        disney: ["geosite:disney"]
-      };
-    [(.warp.preset_groups // [])[] as $group | preset_domains[$group][]?]
-    + [(.warp.custom_domains // [])[] | "domain:" + .]
-    | unique' "${STATE_FILE}"
-}
 
 update_warp_state() {
   local enabled="$1"
@@ -1684,6 +1735,16 @@ warp_socks_reachable() {
     (( attempts > 0 )) && sleep 1
   done
   return 1
+}
+
+warp_socks_quick_check() {
+  local host="$1"
+  local port="$2"
+
+  command -v curl >/dev/null 2>&1 || return 1
+  curl --fail --silent --connect-timeout 2 --max-time 3 \
+    --proxy "socks5h://${host}:${port}" \
+    https://www.cloudflare.com/cdn-cgi/trace >/dev/null 2>&1
 }
 
 wireproxy_is_installed() {
@@ -1813,6 +1874,7 @@ show_warp_status() {
   local groups=""
   local domains=""
   local socks_status
+  local enabled_text
 
   ensure_state
   enabled="$(jq -r '.warp.enabled // false' "${STATE_FILE}")"
@@ -1821,14 +1883,19 @@ show_warp_status() {
   groups="$(jq -r '(.warp.preset_groups // []) | if length == 0 then "无" else join("、") end' "${STATE_FILE}")"
   domains="$(jq -r '(.warp.custom_domains // []) | if length == 0 then "无" else join("、") end' "${STATE_FILE}")"
 
-  if warp_socks_reachable "${host}" "${port}"; then
+  if warp_socks_quick_check "${host}" "${port}"; then
     socks_status="$(printf '%b可用%b' "${green}" "${plain}")"
   else
     socks_status="$(printf '%b不可用%b' "${red}" "${plain}")"
   fi
+  if [[ "${enabled}" == "true" ]]; then
+    enabled_text="$(printf '%b已启用%b' "${green}" "${plain}")"
+  else
+    enabled_text="$(printf '%b未启用%b' "${dim}" "${plain}")"
+  fi
 
   ui_title "WARP 出站与分流" "仅命中所选域名的流量经本地 WARP SOCKS5 转发。"
-  ui_kv "Xray 分流" "${enabled}"
+  ui_kv "Xray 分流" "${enabled_text}"
   ui_kv "SOCKS5 地址" "${host}:${port}"
   ui_kv "SOCKS5 连通性" "${socks_status}"
   ui_kv "预设站点组" "${groups}"
@@ -1845,7 +1912,7 @@ install_warp_socks() {
 
   need_root
   command -v curl >/dev/null 2>&1 || die "安装 WARP 需要 curl。"
-  tmp_dir="${tmp_dir:-$(mktemp -d)}"
+  init_tmp_dir
   warp_script="${tmp_dir}/warp-menu.sh"
 
   ui_section "安装/修复 Cloudflare WARP SOCKS5"
@@ -1904,7 +1971,7 @@ uninstall_warp() {
   need_root
   ensure_state
   confirm "确认卸载 WARP 网络接口和 WireProxy SOCKS5 吗？这会中断所有正在经 WARP 出站的流量" "n" || return 0
-  tmp_dir="${tmp_dir:-$(mktemp -d)}"
+  init_tmp_dir
   warp_script="${tmp_dir}/warp-menu.sh"
   curl -fsSL "${WARP_MENU_URL}" -o "${warp_script}" || die "无法下载 WARP 安装脚本。"
 
@@ -1970,11 +2037,15 @@ update_state_uuid() {
 
 make_unique_tag() {
   local base="$1"
+  local exclude_index="${2:-}"
   local candidate="$base"
   local suffix=2
 
   ensure_state
-  while jq -e --arg tag "${candidate}" '.nodes[]? | select(.tag == $tag)' "${STATE_FILE}" >/dev/null; do
+  while jq -e --arg tag "${candidate}" --arg exclude "${exclude_index}" '
+      .nodes | to_entries[]
+      | select((.key | tostring) != $exclude)
+      | select(.value.tag == $tag)' "${STATE_FILE}" >/dev/null; do
     candidate="${base}-${suffix}"
     suffix=$((suffix + 1))
   done
@@ -2130,9 +2201,13 @@ validate_state_for_rebuild() {
 
 rebuild_config_from_state() {
   local config_tmp
+  local backup_file
+  local -a backups
+  local excess
+  local i
 
   ensure_state
-  [[ -n "${tmp_dir}" ]] || tmp_dir="$(mktemp -d)"
+  [[ -n "${tmp_dir}" ]] || init_tmp_dir
   mkdir -p "${CONFIG_DIR}"
   config_tmp="${tmp_dir}/config.json"
 
@@ -2140,7 +2215,17 @@ rebuild_config_from_state() {
   test_xray_config "${config_tmp}"
 
   if [[ -f "${CONFIG_FILE}" ]]; then
-    cp -a "${CONFIG_FILE}" "${CONFIG_FILE}.bak.$(date +%Y%m%d%H%M%S)"
+    backup_file="${CONFIG_FILE}.bak.$(date +%Y%m%d%H%M%S)"
+    cp -a "${CONFIG_FILE}" "${backup_file}"
+    # 只保留最近若干份配置备份，避免长期运行后无限增长。
+    mapfile -t backups < <(find "$(dirname "${CONFIG_FILE}")" -maxdepth 1 -type f \
+      -name "$(basename "${CONFIG_FILE}").bak.*" -print | sort)
+    excess=$(( ${#backups[@]} - CONFIG_BACKUP_KEEP ))
+    if (( excess > 0 )); then
+      for (( i=0; i<excess; i++ )); do
+        rm -f -- "${backups[$i]}"
+      done
+    fi
   fi
   install -m 0644 "${config_tmp}" "${CONFIG_FILE}"
 }
@@ -2449,9 +2534,16 @@ write_links_from_state() {
   local fingerprint
   local spider_x
   local spider_encoded
+  local links_dir
 
   ensure_state
-  mkdir -p "$(dirname "${LINKS_FILE}")"
+  links_dir="$(dirname "${LINKS_FILE}")"
+  if [[ ! -d "${links_dir}" ]]; then
+    mkdir -p "${links_dir}" 2>/dev/null || die "无法创建链接目录 ${links_dir}；请使用 root 运行，或通过 CXN_LINKS_FILE 指定可写路径。"
+  fi
+  if [[ ! -w "${links_dir}" ]] || { [[ -e "${LINKS_FILE}" ]] && [[ ! -w "${LINKS_FILE}" ]]; }; then
+    die "无法写入链接文件 ${LINKS_FILE}；请使用 root 运行，或通过 CXN_LINKS_FILE 指定可写路径。"
+  fi
   : >"${LINKS_FILE}"
   chmod 600 "${LINKS_FILE}" 2>/dev/null || true
 
@@ -2581,17 +2673,17 @@ xray_service_status_text() {
 
 state_status_text() {
   if state_exists; then
-    printf '%bready%b' "${green}" "${plain}"
+    printf '%b已就绪%b' "${green}" "${plain}"
   else
-    printf '%bnot initialized%b' "${dim}" "${plain}"
+    printf '%b未初始化%b' "${dim}" "${plain}"
   fi
 }
 
 links_status_text() {
   if [[ -s "${LINKS_FILE}" ]]; then
-    printf '%bready%b' "${green}" "${plain}"
+    printf '%b已生成%b' "${green}" "${plain}"
   else
-    printf '%bempty%b' "${dim}" "${plain}"
+    printf '%b为空%b' "${dim}" "${plain}"
   fi
 }
 
@@ -2653,6 +2745,7 @@ reset_selection_flags() {
   vmess_ws_enabled=0
   vless_xhttp_enabled=0
   reality_enabled=0
+  reuse_ws_metadata=0
   ws_client_port=443
   vless_ws_port=8443
   vless_ws_public_port=""
@@ -2723,7 +2816,7 @@ list_nodes() {
         public_port="$(jq -r '.public_port // .port' <<<"${node_json}")"
         host="$(jq -r '.host' <<<"${node_json}")"
         path="$(jq -r '.path' <<<"${node_json}")"
-        detail="listen:${port} public:${public_port} host:${host} path:${path}"
+        detail="监听:${port} 公开:${public_port} 主机:${host} 路径:${path}"
         printf '  %b%-4s%b %-18s %-16s %s\n' "${yellow}" "${index}" "${plain}" "${node_name}" "${type_label}" "${detail}"
         ;;
       vless-reality-vision)
@@ -2732,7 +2825,7 @@ list_nodes() {
         target="$(jq -r '.target' <<<"${node_json}")"
         target_port="$(jq -r '.target_port' <<<"${node_json}")"
         short_id="$(jq -r '.short_id' <<<"${node_json}")"
-        detail="addr:${addr}:${port} target:${target}:${target_port} sid:${short_id}"
+        detail="地址:${addr}:${port} 目标:${target}:${target_port} 短ID:${short_id}"
         printf '  %b%-4s%b %-18s %-16s %s\n' "${yellow}" "${index}" "${plain}" "${node_name}" "${type_label}" "${detail}"
         ;;
       *)
@@ -2793,6 +2886,7 @@ prompt_existing_or_new_ws_metadata() {
   if [[ -n "${ws_domain}" && -n "${ws_cert_file}" && -n "${ws_key_file}" ]]; then
     if confirm "继续使用当前 CDN TLS 域名和证书配置吗" "y"; then
       validate_cert_pair "${ws_cert_file}" "${ws_key_file}"
+      reuse_ws_metadata=1
       return
     fi
   fi
@@ -2900,6 +2994,12 @@ cmd_warp() {
         else
           groups_json="$(jq -c '.warp.preset_groups // []' "${STATE_FILE}")"
           domains_json="$(jq -c '.warp.custom_domains // []' "${STATE_FILE}")"
+          if [[ "${groups_json}" == "[]" && "${domains_json}" == "[]" ]]; then
+            warn "当前没有配置任何分流站点，启用后不会命中任何域名。"
+            if ! confirm "仍要启用 WARP 分流吗" "n"; then
+              continue
+            fi
+          fi
           update_warp_state true "${host}" "${port}" "${groups_json}" "${domains_json}"
           rebuild_config_from_state
           restart_xray
@@ -2933,7 +3033,7 @@ cmd_install() {
 
   ui_title "安装/重新初始化" "安装或更新 Xray，并重新初始化本脚本管理的节点。"
   confirm_reinitialize_existing_nodes
-  tmp_dir="$(mktemp -d)"
+  init_tmp_dir
   install_dependencies
   install_xray
 
@@ -2961,7 +3061,7 @@ cmd_add() {
   need_root
   check_system
   resolve_xray_bin
-  tmp_dir="$(mktemp -d)"
+  init_tmp_dir
   ensure_state
   load_state_globals
   ensure_uuid_for_state
@@ -2998,6 +3098,7 @@ modify_ws_node() {
   local new_public_port
   local new_path
   local new_host
+  local new_tag
   local tmp_state
   local label
 
@@ -3033,18 +3134,20 @@ modify_ws_node() {
   require_json_number "节点索引" "${index}"
   require_json_number "${label} 监听端口" "${new_port}"
   require_json_number "${label} 客户端公开端口" "${new_public_port}"
+  new_tag="$(make_unique_tag "${type}-${new_port}" "${index}")"
   tmp_state="$(mktemp "${STATE_DIR}/state.XXXXXX")"
   jq \
     --argjson index "${index}" \
     --argjson port "${new_port}" \
     --argjson public_port "${new_public_port}" \
+    --arg tag "${new_tag}" \
     --arg path "${new_path}" \
     --arg host "${new_host}" \
     '.nodes[$index].port = $port
      | .nodes[$index].public_port = $public_port
      | .nodes[$index].path = $path
      | .nodes[$index].host = $host
-     | .nodes[$index].tag = (.nodes[$index].type + "-" + ($port | tostring))' \
+     | .nodes[$index].tag = $tag' \
     "${STATE_FILE}" >"${tmp_state}"
   chmod 600 "${tmp_state}" 2>/dev/null || true
   mv "${tmp_state}" "${STATE_FILE}"
@@ -3061,6 +3164,7 @@ modify_reality_node() {
   local new_addr
   local new_port
   local new_short_id
+  local new_tag
   local tmp_state
 
   require_json_number "节点索引" "${index}"
@@ -3081,6 +3185,7 @@ modify_reality_node() {
   require_json_number "节点索引" "${index}"
   require_json_number "Reality 监听端口" "${new_port}"
   require_json_number "Reality 目标端口" "${reality_target_port}"
+  new_tag="$(make_unique_tag "vless-reality-vision-${new_port}" "${index}")"
   tmp_state="$(mktemp "${STATE_DIR}/state.XXXXXX")"
   jq \
     --argjson index "${index}" \
@@ -3089,12 +3194,13 @@ modify_reality_node() {
     --arg target "${reality_target}" \
     --argjson target_port "${reality_target_port}" \
     --arg short_id "${new_short_id}" \
+    --arg tag "${new_tag}" \
     '.nodes[$index].port = $port
      | .nodes[$index].addr = $addr
      | .nodes[$index].target = $target
      | .nodes[$index].target_port = $target_port
      | .nodes[$index].short_id = $short_id
-     | .nodes[$index].tag = ("vless-reality-vision-" + ($port | tostring))' \
+     | .nodes[$index].tag = $tag' \
     "${STATE_FILE}" >"${tmp_state}"
   chmod 600 "${tmp_state}" 2>/dev/null || true
   mv "${tmp_state}" "${STATE_FILE}"
@@ -3107,7 +3213,7 @@ cmd_modify() {
   need_root
   check_system
   resolve_xray_bin
-  tmp_dir="$(mktemp -d)"
+  init_tmp_dir
   ensure_state
   ui_title "修改节点" "选择一个已有节点后更新端口、Path、Host/SNI 或 Reality 参数。"
   index="$(select_node_index)"
@@ -3141,7 +3247,7 @@ cmd_delete() {
   need_root
   check_system
   resolve_xray_bin
-  tmp_dir="$(mktemp -d)"
+  init_tmp_dir
   ensure_state
   ui_title "删除节点" "选择一个已管理节点并重建 Xray 配置，不卸载 Xray。"
   index="$(select_node_index)"
@@ -3167,7 +3273,7 @@ cmd_delete_all() {
   need_root
   check_system
   resolve_xray_bin
-  tmp_dir="$(mktemp -d)"
+  init_tmp_dir
   ensure_state
   ui_title "清空节点" "此操作只清空本脚本管理的节点并重建空配置，不卸载 Xray。"
   list_nodes
@@ -3218,7 +3324,7 @@ cmd_uninstall() {
     if confirm "是否一并删除证书目录 ${CERT_DIR}" "y"; then
       delete_certs=1
     else
-      tmp_dir="${tmp_dir:-$(mktemp -d)}"
+      init_tmp_dir
       cert_backup="${tmp_dir}/cert-backup"
       mkdir -p "${cert_backup}"
       cp -a "${CERT_DIR}" "${cert_backup}/certs"
@@ -3229,7 +3335,7 @@ cmd_uninstall() {
 
   if find_xray_bin >/dev/null 2>&1; then
     command -v curl >/dev/null 2>&1 || die "卸载 Xray 需要 curl；已保留状态、配置和证书。"
-    tmp_dir="${tmp_dir:-$(mktemp -d)}"
+    init_tmp_dir
     remove_script="${tmp_dir}/xray-install-release.sh"
     if ! curl -fsSL --connect-timeout 5 --max-time 30 "${XRAY_INSTALL_URL}" -o "${remove_script}"; then
       if [[ -n "${cert_backup}" ]]; then
@@ -3248,6 +3354,7 @@ cmd_uninstall() {
   fi
 
   rm -f "${STATE_FILE}" "${LINKS_FILE}"
+  rm -f "${XRAY_UPDATE_CACHE_FILE}" 2>/dev/null || true
   if (( delete_certs )); then
     rm -rf "${CONFIG_DIR}"
   else
