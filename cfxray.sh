@@ -5,6 +5,12 @@ CONFIG_DIR="${CXN_CONFIG_DIR:-/usr/local/etc/xray}"
 CONFIG_FILE="${CONFIG_DIR}/config.json"
 CERT_DIR="${CONFIG_DIR}/certs"
 XRAY_LOG_DIR="${CXN_XRAY_LOG_DIR:-/var/log/xray}"
+LOGROTATE_CONF_DIR="${CXN_LOGROTATE_CONF_DIR:-/etc/logrotate.d}"
+XRAY_LOGROTATE_FILE="${LOGROTATE_CONF_DIR}/xray"
+LOGROTATE_MARKER="# Managed by cfxray.sh"
+SYSTEMD_UNIT_DIR="${CXN_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"
+LOGROTATE_FALLBACK_SERVICE="cfxray-logrotate.service"
+LOGROTATE_FALLBACK_TIMER="cfxray-logrotate.timer"
 STATE_DIR="${CXN_STATE_DIR:-/etc/cloudflare-xray-node}"
 STATE_FILE="${STATE_DIR}/state.json"
 LINKS_FILE="${CXN_LINKS_FILE:-/root/xray-node-links.txt}"
@@ -499,6 +505,185 @@ EOF
   systemctl daemon-reload
 }
 
+logrotate_config_is_managed() {
+  [[ -f "${XRAY_LOGROTATE_FILE}" ]] && grep -Fq "${LOGROTATE_MARKER}" "${XRAY_LOGROTATE_FILE}" 2>/dev/null
+}
+
+ensure_logrotate_installed() {
+  if command -v logrotate >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if ! command -v apt-get >/dev/null 2>&1; then
+    warn "未找到 logrotate 与 apt-get，跳过日志轮转配置。"
+    return 1
+  fi
+
+  log "安装 logrotate 以支持 Xray 日志轮转..."
+  if ! apt-get update >/dev/null 2>&1 || ! apt-get install -y logrotate >/dev/null 2>&1; then
+    warn "logrotate 安装失败，跳过日志轮转配置。"
+    return 1
+  fi
+
+  if ! command -v logrotate >/dev/null 2>&1; then
+    warn "logrotate 安装后仍不可用，跳过日志轮转配置。"
+    return 1
+  fi
+}
+
+write_managed_logrotate_config() {
+  local backup_file=""
+  local stamp
+  local suffix=0
+  local tmp_file=""
+
+  mkdir -p "${LOGROTATE_CONF_DIR}" || {
+    warn "无法创建 logrotate 配置目录 ${LOGROTATE_CONF_DIR}，跳过日志轮转配置。"
+    return 1
+  }
+
+  if [[ -f "${XRAY_LOGROTATE_FILE}" ]] && ! logrotate_config_is_managed; then
+    stamp="$(date +%Y%m%d%H%M%S)"
+    backup_file="${XRAY_LOGROTATE_FILE}.bak.${stamp}"
+    while [[ -e "${backup_file}" ]]; do
+      suffix=$((suffix + 1))
+      backup_file="${XRAY_LOGROTATE_FILE}.bak.${stamp}.${suffix}"
+    done
+    if ! cp -a "${XRAY_LOGROTATE_FILE}" "${backup_file}"; then
+      warn "备份原有 logrotate 配置失败，跳过覆盖 ${XRAY_LOGROTATE_FILE}。"
+      return 1
+    fi
+    log "已备份原有 logrotate 配置到 ${backup_file}。"
+  fi
+
+  tmp_file="$(mktemp "${LOGROTATE_CONF_DIR}/.xray-logrotate.XXXXXX")" || {
+    warn "无法创建临时 logrotate 配置，跳过日志轮转配置。"
+    return 1
+  }
+
+  cat >"${tmp_file}" <<EOF
+${LOGROTATE_MARKER}
+${XRAY_LOG_DIR}/*.log {
+    daily
+    missingok
+    rotate 7
+    compress
+    delaycompress
+    notifempty
+    copytruncate
+}
+EOF
+
+  chmod 0644 "${tmp_file}" 2>/dev/null || true
+  if [[ "${EUID}" -eq 0 ]]; then
+    chown root:root "${tmp_file}" 2>/dev/null || true
+  fi
+
+  if ! mv -f "${tmp_file}" "${XRAY_LOGROTATE_FILE}"; then
+    rm -f "${tmp_file}" 2>/dev/null || true
+    warn "写入 logrotate 配置 ${XRAY_LOGROTATE_FILE} 失败。"
+    return 1
+  fi
+}
+
+system_timer_unit_exists() {
+  local unit_name="$1"
+  local units=""
+
+  command -v systemctl >/dev/null 2>&1 || return 1
+  units="$(systemctl list-unit-files 2>/dev/null || true)"
+  grep -Eq "^${unit_name}[[:space:]]" <<<"${units}"
+}
+
+ensure_logrotate_timer() {
+  local service_unit="${SYSTEMD_UNIT_DIR}/${LOGROTATE_FALLBACK_SERVICE}"
+  local timer_unit="${SYSTEMD_UNIT_DIR}/${LOGROTATE_FALLBACK_TIMER}"
+
+  if ! command -v systemctl >/dev/null 2>&1; then
+    warn "未找到 systemctl，跳过日志轮转定时任务配置。"
+    return 0
+  fi
+
+  if system_timer_unit_exists "logrotate.timer"; then
+    if systemctl enable --now logrotate.timer >/dev/null 2>&1; then
+      log "已启用系统 logrotate.timer 执行日志轮转。"
+    else
+      warn "启用系统 logrotate.timer 失败，请手动执行：systemctl enable --now logrotate.timer"
+    fi
+    return 0
+  fi
+
+  mkdir -p "${SYSTEMD_UNIT_DIR}" || {
+    warn "无法创建 systemd 单元目录 ${SYSTEMD_UNIT_DIR}，跳过日志轮转定时任务配置。"
+    return 1
+  }
+
+  cat >"${service_unit}" <<EOF
+[Unit]
+Description=Rotate Xray logs
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/logrotate ${XRAY_LOGROTATE_FILE}
+EOF
+
+  cat >"${timer_unit}" <<EOF
+[Unit]
+Description=Rotate Xray logs daily
+
+[Timer]
+OnCalendar=*-*-* 00:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  chmod 0644 "${service_unit}" "${timer_unit}" 2>/dev/null || true
+  if [[ "${EUID}" -eq 0 ]]; then
+    chown root:root "${service_unit}" "${timer_unit}" 2>/dev/null || true
+  fi
+
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  if systemctl enable --now "${LOGROTATE_FALLBACK_TIMER}" >/dev/null 2>&1; then
+    log "已创建并启用 ${LOGROTATE_FALLBACK_TIMER} 定时执行日志轮转。"
+  else
+    warn "启用 ${LOGROTATE_FALLBACK_TIMER} 失败，请手动执行：systemctl enable --now ${LOGROTATE_FALLBACK_TIMER}"
+  fi
+}
+
+ensure_logrotate_config() {
+  ensure_logrotate_installed || return 1
+  write_managed_logrotate_config || return 1
+  ensure_logrotate_timer || true
+  return 0
+}
+
+cleanup_managed_logrotate() {
+  local service_unit="${SYSTEMD_UNIT_DIR}/${LOGROTATE_FALLBACK_SERVICE}"
+  local timer_unit="${SYSTEMD_UNIT_DIR}/${LOGROTATE_FALLBACK_TIMER}"
+
+  if logrotate_config_is_managed; then
+    if rm -f "${XRAY_LOGROTATE_FILE}"; then
+      log "已删除受管 logrotate 配置 ${XRAY_LOGROTATE_FILE}。"
+    else
+      warn "删除受管 logrotate 配置失败：${XRAY_LOGROTATE_FILE}"
+    fi
+  fi
+
+  if [[ -f "${service_unit}" || -f "${timer_unit}" ]]; then
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl stop "${LOGROTATE_FALLBACK_TIMER}" >/dev/null 2>&1 || true
+      systemctl disable "${LOGROTATE_FALLBACK_TIMER}" >/dev/null 2>&1 || true
+    fi
+    rm -f "${service_unit}" "${timer_unit}" || warn "删除日志轮转 systemd 单元失败。"
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    log "已移除日志轮转定时任务 ${LOGROTATE_FALLBACK_TIMER}。"
+  fi
+}
+
 install_xray_geodata_direct() {
   local work_dir
   local geoip_tmp
@@ -637,6 +822,7 @@ install_xray() {
   mkdir -p "${CONFIG_DIR}" "${CERT_DIR}"
   xray_update_checked=0
   rm -f "${XRAY_UPDATE_CACHE_FILE}" 2>/dev/null || true
+  ensure_logrotate_config || warn "日志轮转配置未完成，请检查上方提示。"
 }
 
 find_xray_bin() {
@@ -2228,6 +2414,7 @@ rebuild_config_from_state() {
     fi
   fi
   install -m 0644 "${config_tmp}" "${CONFIG_FILE}"
+  ensure_logrotate_config || warn "日志轮转配置未完成，请检查上方提示。"
 }
 
 build_config_from_state_to_file() {
@@ -3315,6 +3502,7 @@ cmd_uninstall() {
   local remove_script
   local cert_backup=""
   local delete_certs=0
+  local logrotate_custom_backup=""
 
   need_root
   ui_title "卸载 Xray" "将调用官方脚本移除 Xray，并清理状态、链接和配置；证书目录可单独保留。"
@@ -3331,6 +3519,15 @@ cmd_uninstall() {
     fi
   else
     delete_certs=1
+  fi
+
+  if [[ -f "${XRAY_LOGROTATE_FILE}" ]] && ! logrotate_config_is_managed; then
+    init_tmp_dir
+    logrotate_custom_backup="${tmp_dir}/logrotate-xray-custom"
+    if ! cp -a "${XRAY_LOGROTATE_FILE}" "${logrotate_custom_backup}"; then
+      warn "备份自定义 logrotate 配置失败，卸载后可能无法保留 ${XRAY_LOGROTATE_FILE}。"
+      logrotate_custom_backup=""
+    fi
   fi
 
   if find_xray_bin >/dev/null 2>&1; then
@@ -3350,6 +3547,16 @@ cmd_uninstall() {
         cp -a "${cert_backup}/certs/." "${CERT_DIR}/"
       fi
       die "Xray 官方卸载脚本执行失败；已保留状态、配置和证书。请检查上方输出后重试。"
+    fi
+  fi
+
+  cleanup_managed_logrotate
+  if [[ -n "${logrotate_custom_backup}" && -f "${logrotate_custom_backup}" && ! -f "${XRAY_LOGROTATE_FILE}" ]]; then
+    mkdir -p "$(dirname "${XRAY_LOGROTATE_FILE}")"
+    if cp -a "${logrotate_custom_backup}" "${XRAY_LOGROTATE_FILE}"; then
+      log "已保留原有自定义 logrotate 配置 ${XRAY_LOGROTATE_FILE}。"
+    else
+      warn "恢复自定义 logrotate 配置失败，备份位于 ${logrotate_custom_backup}。"
     fi
   fi
 
